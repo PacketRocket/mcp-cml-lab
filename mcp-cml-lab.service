@@ -1,0 +1,22 @@
+[Unit]
+Description=MCP CML Lab Server
+After=network.target
+
+[Service]
+Type=simple
+User=igor
+WorkingDirectory=/home/igor/projects/mcp-cml-lab
+ExecStart=/home/igor/projects/mcp-cml-lab/.venv/bin/mcp-cml-lab
+Environment=CML_URL=https://192.168.137.200
+Environment=CML_USER=admin
+Environment=CML_PASS=Kolokator=2204
+Environment=MCP_TRANSPORT=streamable-http
+Environment=MCP_PORT=8900
+Environment=MCP_OAUTH_CLIENT_ID=53d9e794b59f285b556966921598de18
+Environment=MCP_OAUTH_CLIENT_SECRET=ececbb49ecc81613af8b242ff813613699d18823e1c07fab3f7d3f688b18bda3
+Environment=MCP_SERVER_URL=https://hal.hal-9000-lab.org
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
