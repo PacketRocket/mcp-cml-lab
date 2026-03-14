@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
@@ -425,6 +426,55 @@ def node_console_key(lab_id: str, node_id: str) -> dict[str, Any]:
         "console_url": f"https://{host}/lab/{lab.id}/node/{node.id}/console",
         "state": node.state,
     }
+
+
+# ---------------------------------------------------------------------------
+# Command execution (pyATS)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def node_run_command(lab_id: str, node_id: str, command: str) -> str:
+    """Execute a show command on a running node and return the output.
+
+    Uses pyATS to connect to the node via SSH/telnet and run the command.
+    The node must be booted and reachable. Works with IOS, IOS-XE, IOS-XR,
+    NX-OS, and ASA devices.
+
+    Examples: "show ip route", "show running-config", "show ip ospf neighbor",
+    "show ip bgp summary", "show interfaces brief"
+
+    Args:
+        lab_id: Lab ID containing the node.
+        node_id: Node ID to execute the command on.
+        command: The show/exec command to run (e.g. "show ip route").
+    """
+    lab = _get_lab(lab_id)
+    lab.sync_pyats()
+    node = lab.get_node_by_id(node_id)
+    return node.run_pyats_command(command)
+
+
+@mcp.tool()
+def node_run_config_command(lab_id: str, node_id: str, command: str) -> str:
+    """Execute a configuration command on a running node.
+
+    Uses pyATS to connect and enter config mode. Supports multi-line
+    config by separating commands with newlines.
+
+    Examples:
+    - "interface GigabitEthernet0/1\\nip address 10.0.0.1 255.255.255.0\\nno shutdown"
+    - "router ospf 1\\nnetwork 10.0.0.0 0.0.0.255 area 0"
+
+    Args:
+        lab_id: Lab ID containing the node.
+        node_id: Node ID to configure.
+        command: Config command(s), use newlines for multiple lines.
+    """
+    lab = _get_lab(lab_id)
+    lab.sync_pyats()
+    node = lab.get_node_by_id(node_id)
+    return node.run_pyats_config_command(command)
 
 
 # ---------------------------------------------------------------------------
@@ -1528,6 +1578,177 @@ def lab_find_by_title(title: str) -> list[dict[str, Any]]:
     return [
         {"id": lab.id, "title": lab.title, "state": lab.state()} for lab in labs
     ]
+
+
+# ---------------------------------------------------------------------------
+# ESXi VM Management (SSH)
+# ---------------------------------------------------------------------------
+
+_ESXI_HOST = os.environ.get("ESXI_HOST", "192.168.137.101")
+_ESXI_USER = os.environ.get("ESXI_USER", "root")
+_ESXI_PASS = os.environ.get("ESXI_PASS", "")
+
+
+def _esxi_run(command: str) -> str:
+    """Run a command on ESXi via SSH."""
+    import paramiko
+
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(
+            _ESXI_HOST, username=_ESXI_USER, password=_ESXI_PASS, timeout=10
+        )
+        _, stdout, stderr = client.exec_command(command)
+        output = stdout.read().decode().strip()
+        error = stderr.read().decode().strip()
+        return output if not error else f"{output}\nSTDERR: {error}"
+    finally:
+        client.close()
+
+
+@mcp.tool()
+def esxi_vm_list() -> str:
+    """List all VMs on the ESXi host with their IDs, names, and files."""
+    return _esxi_run("vim-cmd vmsvc/getallvms")
+
+
+@mcp.tool()
+def esxi_vm_status(vm_id: int) -> str:
+    """Get the power state of a VM on ESXi.
+
+    Args:
+        vm_id: The VM ID (from esxi_vm_list).
+    """
+    return _esxi_run(f"vim-cmd vmsvc/power.getstate {vm_id}")
+
+
+@mcp.tool()
+def esxi_vm_start(vm_id: int) -> str:
+    """Power on a VM on ESXi.
+
+    Args:
+        vm_id: The VM ID to power on.
+    """
+    return _esxi_run(f"vim-cmd vmsvc/power.on {vm_id}")
+
+
+@mcp.tool()
+def esxi_vm_stop(vm_id: int, graceful: bool = True) -> str:
+    """Power off a VM on ESXi.
+
+    Args:
+        vm_id: The VM ID to power off.
+        graceful: If True, uses guest shutdown (requires VMware Tools).
+                  If False, does a hard power off.
+    """
+    cmd = "power.shutdown" if graceful else "power.off"
+    return _esxi_run(f"vim-cmd vmsvc/{cmd} {vm_id}")
+
+
+@mcp.tool()
+def esxi_host_info() -> str:
+    """Get ESXi host version and hardware info."""
+    version = _esxi_run("esxcli system version get")
+    hostname = _esxi_run("esxcli system hostname get")
+    return f"{hostname}\n\n{version}"
+
+
+# ---------------------------------------------------------------------------
+# Cisco UCS CIMC Management (SSH)
+# ---------------------------------------------------------------------------
+
+_CIMC_HOST = os.environ.get("CIMC_HOST", "192.168.137.199")
+_CIMC_USER = os.environ.get("CIMC_USER", "admin")
+_CIMC_PASS = os.environ.get("CIMC_PASS", "")
+
+
+def _cimc_run(commands: list[str], wait: float = 1.5) -> str:
+    """Run commands on CIMC via interactive SSH shell."""
+    import paramiko
+
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(
+            _CIMC_HOST, username=_CIMC_USER, password=_CIMC_PASS, timeout=10
+        )
+        shell = client.invoke_shell()
+        time.sleep(2)
+        shell.recv(65535)  # clear banner
+
+        output_parts = []
+        for cmd in commands:
+            shell.send(cmd + "\n")
+            time.sleep(wait)
+            chunk = shell.recv(65535).decode()
+            output_parts.append(chunk)
+
+        return "\n".join(output_parts).strip()
+    finally:
+        client.close()
+
+
+@mcp.tool()
+def cimc_power_status() -> str:
+    """Get the current power status of the UCS server via CIMC."""
+    return _cimc_run(["show chassis"])
+
+
+@mcp.tool()
+def cimc_power_on() -> str:
+    """Power on the UCS server via CIMC."""
+    return _cimc_run(["scope chassis", "power on", "y", "exit"])
+
+
+@mcp.tool()
+def cimc_power_off(graceful: bool = True) -> str:
+    """Power off the UCS server via CIMC.
+
+    Args:
+        graceful: If True, sends ACPI shutdown. If False, hard power off.
+    """
+    cmd = "power shutdown" if graceful else "power off"
+    return _cimc_run(["scope chassis", cmd, "y", "exit"])
+
+
+@mcp.tool()
+def cimc_power_cycle() -> str:
+    """Power cycle the UCS server via CIMC."""
+    return _cimc_run(["scope chassis", "power cycle", "y", "exit"])
+
+
+@mcp.tool()
+def cimc_faults() -> str:
+    """Show active faults/alarms on the UCS server via CIMC."""
+    return _cimc_run(["show fault"])
+
+
+@mcp.tool()
+def cimc_health() -> str:
+    """Show hardware health: fans, PSUs, and temperatures via CIMC."""
+    return _cimc_run([
+        "scope chassis",
+        "show fan",
+        "show psu",
+        "exit",
+    ], wait=2)
+
+
+@mcp.tool()
+def cimc_run_command(commands: list[str]) -> str:
+    """Run arbitrary CIMC CLI commands via SSH.
+
+    CIMC uses scope-based navigation. Send a list of commands
+    that will be executed sequentially in an interactive shell.
+
+    Examples:
+    - ["show chassis"] — server power and serial
+    - ["show fault"] — active faults
+    - ["scope chassis", "show fan", "exit"] — fan status
+    - ["scope cimc", "show network", "exit"] — CIMC network config
+    """
+    return _cimc_run(commands)
 
 
 # ---------------------------------------------------------------------------
