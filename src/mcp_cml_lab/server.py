@@ -452,7 +452,10 @@ def node_run_command(lab_id: str, node_id: str, command: str) -> str:
     lab = _get_lab(lab_id)
     lab.sync_pyats()
     node = lab.get_node_by_id(node_id)
-    return node.run_pyats_command(command)
+    try:
+        return node.run_pyats_command(command)
+    finally:
+        lab.cleanup_pyats_connections()
 
 
 @mcp.tool()
@@ -474,7 +477,10 @@ def node_run_config_command(lab_id: str, node_id: str, command: str) -> str:
     lab = _get_lab(lab_id)
     lab.sync_pyats()
     node = lab.get_node_by_id(node_id)
-    return node.run_pyats_config_command(command)
+    try:
+        return node.run_pyats_config_command(command)
+    finally:
+        lab.cleanup_pyats_connections()
 
 
 # ---------------------------------------------------------------------------
