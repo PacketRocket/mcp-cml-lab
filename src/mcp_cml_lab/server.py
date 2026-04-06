@@ -41,31 +41,81 @@ mcp = FastMCP(
     **_auth_kwargs,
 )
 
-_client: ClientLibrary | None = None
+_client_big: ClientLibrary | None = None
+_client_small: ClientLibrary | None = None
+
+# Node types suitable for the small CML (lightweight nodes only)
+_SMALL_CML_NODE_TYPES = {
+    "alpine",
+    "iol",
+    "iol-xe",
+    "iosvl2",
+    "unmanaged_switch",
+    "external_connector",
+}
 
 
-def _get_client() -> ClientLibrary:
-    global _client
-    if _client is None:
-        url = os.environ.get("CML_URL", "")
-        user = os.environ.get("CML_USER", "admin")
-        password = os.environ.get("CML_PASS", "")
-        ssl_verify = os.environ.get("CML_SSL_VERIFY", "false").lower() not in (
-            "false",
-            "0",
-            "no",
-        )
-        if not url:
-            raise ValueError("CML_URL environment variable is required")
-        if not password:
-            raise ValueError("CML_PASS environment variable is required")
-        _client = ClientLibrary(url, user, password, ssl_verify=ssl_verify)
-    return _client
+def _get_client(server: str = "big") -> ClientLibrary:
+    global _client_big, _client_small
+    if server == "small":
+        if _client_small is None:
+            url = os.environ.get("CML_SMALL_URL", "")
+            user = os.environ.get("CML_USER", "admin")
+            password = os.environ.get("CML_PASS", "")
+            ssl_verify = os.environ.get("CML_SSL_VERIFY", "false").lower() not in (
+                "false",
+                "0",
+                "no",
+            )
+            if not url:
+                raise ValueError("CML_SMALL_URL environment variable is required")
+            if not password:
+                raise ValueError("CML_PASS environment variable is required")
+            _client_small = ClientLibrary(url, user, password, ssl_verify=ssl_verify)
+        return _client_small
+    else:
+        if _client_big is None:
+            url = os.environ.get("CML_URL", "")
+            user = os.environ.get("CML_USER", "admin")
+            password = os.environ.get("CML_PASS", "")
+            ssl_verify = os.environ.get("CML_SSL_VERIFY", "false").lower() not in (
+                "false",
+                "0",
+                "no",
+            )
+            if not url:
+                raise ValueError("CML_URL environment variable is required")
+            if not password:
+                raise ValueError("CML_PASS environment variable is required")
+            _client_big = ClientLibrary(url, user, password, ssl_verify=ssl_verify)
+        return _client_big
+
+
+_lab_server_cache: dict[str, str] = {}
 
 
 def _get_lab(lab_id: str):
-    client = _get_client()
-    return client.join_existing_lab(lab_id)
+    """Find and join a lab by ID, auto-detecting which CML server has it."""
+    # Check cache first
+    if lab_id in _lab_server_cache:
+        client = _get_client(_lab_server_cache[lab_id])
+        return client.join_existing_lab(lab_id)
+    for server in ("big", "small"):
+        try:
+            client = _get_client(server)
+            lab = client.join_existing_lab(lab_id)
+            _lab_server_cache[lab_id] = server
+            return lab
+        except Exception:
+            continue
+    raise ValueError(f"Lab {lab_id} not found on either CML server")
+
+
+def _get_lab_server(lab_id: str) -> str:
+    """Return which server ("big" or "small") owns a lab."""
+    if lab_id not in _lab_server_cache:
+        _get_lab(lab_id)  # populates cache
+    return _lab_server_cache[lab_id]
 
 
 def _node_bounds(
@@ -93,12 +143,19 @@ def _node_bounds(
 
 
 @mcp.tool()
-def system_info() -> dict[str, Any]:
-    """Get CML server system information and diagnostics."""
-    client = _get_client()
+def system_info(server: str = "big") -> dict[str, Any]:
+    """Get CML server system information and diagnostics.
+
+    Args:
+        server: Which CML server to query — "big" (UCS, 192.168.137.200)
+                or "small" (lightweight, 192.168.137.201, always on).
+    """
+    client = _get_client(server)
+    diag = client.get_diagnostics()
     return {
+        "server": server,
         "host": client.get_host(),
-        "diagnostics": json.loads(client.get_diagnostics()),
+        "diagnostics": json.loads(diag) if isinstance(diag, str) else diag,
     }
 
 
@@ -108,21 +165,30 @@ def system_info() -> dict[str, Any]:
 
 
 @mcp.tool()
-def lab_list() -> list[dict[str, Any]]:
-    """List all labs on the CML server."""
-    client = _get_client()
-    labs = client.all_labs()
-    return [
-        {
-            "id": lab.id,
-            "title": lab.title,
-            "description": lab.description,
-            "state": lab.state(),
-            "node_count": len(lab.nodes()),
-            "link_count": len(lab.links()),
-        }
-        for lab in labs
-    ]
+def lab_list(server: str = "all") -> list[dict[str, Any]]:
+    """List all labs on CML server(s).
+
+    Args:
+        server: "big", "small", or "all" (default) to list from both servers.
+    """
+    results = []
+    servers = ["big", "small"] if server == "all" else [server]
+    for srv in servers:
+        try:
+            client = _get_client(srv)
+            for lab in client.all_labs():
+                results.append({
+                    "id": lab.id,
+                    "title": lab.title,
+                    "description": lab.description,
+                    "state": lab.state(),
+                    "node_count": len(lab.nodes()),
+                    "link_count": len(lab.links()),
+                    "server": srv,
+                })
+        except Exception:
+            continue
+    return results
 
 
 @mcp.tool()
@@ -184,24 +250,39 @@ def lab_get(lab_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 def lab_create(
-    title: str, description: str = "", notes: str = ""
+    title: str, description: str = "", notes: str = "", server: str = "big"
 ) -> dict[str, Any]:
-    """Create a new empty lab."""
-    client = _get_client()
+    """Create a new empty lab.
+
+    Args:
+        title: Lab title.
+        description: Lab description.
+        notes: Lab notes (markdown lab guide).
+        server: "big" (UCS CML, for heavy nodes like CSR1000v, IOSXRv, NX-OS,
+                ASAv, Cat8000v, Cat9000v) or "small" (lightweight CML, always on,
+                for alpine, IOL, IOL-XE, IOSvL2, unmanaged_switch,
+                external_connector, and containers only).
+    """
+    client = _get_client(server)
     lab = client.create_lab(title)
     if description:
         lab.description = description
     if notes:
         lab.notes = notes
-    return {"id": lab.id, "title": lab.title}
+    return {"id": lab.id, "title": lab.title, "server": server}
 
 
 @mcp.tool()
 def lab_delete(lab_id: str) -> str:
     """Delete a lab. The lab must be stopped and wiped first."""
-    client = _get_client()
-    client.remove_lab(lab_id)
-    return f"Lab {lab_id} deleted"
+    for server in ("big", "small"):
+        try:
+            client = _get_client(server)
+            client.remove_lab(lab_id)
+            return f"Lab {lab_id} deleted from {server} CML"
+        except Exception:
+            continue
+    raise ValueError(f"Lab {lab_id} not found on either CML server")
 
 
 @mcp.tool()
@@ -236,11 +317,19 @@ def lab_download(lab_id: str) -> str:
 
 
 @mcp.tool()
-def lab_import(topology_yaml: str, title: str | None = None) -> dict[str, Any]:
-    """Import a lab from a YAML topology string."""
-    client = _get_client()
+def lab_import(
+    topology_yaml: str, title: str | None = None, server: str = "big"
+) -> dict[str, Any]:
+    """Import a lab from a YAML topology string.
+
+    Args:
+        topology_yaml: YAML topology string.
+        title: Optional lab title override.
+        server: "big" or "small" CML server to import into.
+    """
+    client = _get_client(server)
     lab = client.import_lab(topology_yaml, title=title)
-    return {"id": lab.id, "title": lab.title}
+    return {"id": lab.id, "title": lab.title, "server": server}
 
 
 # ---------------------------------------------------------------------------
@@ -416,10 +505,10 @@ def node_console_key(lab_id: str, node_id: str) -> dict[str, Any]:
     Returns the console URL that can be used to connect to the node's serial console.
     The node must be running.
     """
-    client = _get_client()
     lab = _get_lab(lab_id)
-    node = lab.get_node_by_id(node_id)
+    client = _get_client(_get_lab_server(lab_id))
     host = client.get_host()
+    node = lab.get_node_by_id(node_id)
     return {
         "node_id": node.id,
         "label": node.label,
@@ -618,43 +707,66 @@ def link_delete(lab_id: str, link_id: str) -> str:
 
 
 @mcp.tool()
-def node_definitions_list() -> list[dict[str, Any]]:
-    """List all available node definitions (device types)."""
-    client = _get_client()
+def node_definitions_list(server: str = "big") -> list[dict[str, Any]]:
+    """List all available node definitions (device types).
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     return client.definitions.node_definitions()
 
 
 @mcp.tool()
-def image_definitions_list() -> list[dict[str, Any]]:
-    """List all available image definitions."""
-    client = _get_client()
+def image_definitions_list(server: str = "big") -> list[dict[str, Any]]:
+    """List all available image definitions.
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     return client.definitions.image_definitions()
 
 
 @mcp.tool()
-def image_definitions_for_node(node_definition_id: str) -> list[dict[str, Any]]:
-    """List image definitions available for a specific node type."""
-    client = _get_client()
+def image_definitions_for_node(
+    node_definition_id: str, server: str = "big"
+) -> list[dict[str, Any]]:
+    """List image definitions available for a specific node type.
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     return client.definitions.image_definitions_for_node_definition(
         node_definition_id
     )
 
 
 @mcp.tool()
-def image_upload(filename: str, rename: str | None = None) -> str:
+def image_upload(
+    filename: str, rename: str | None = None, server: str = "big"
+) -> str:
     """Upload a disk image file (qcow2, etc.) to the CML server.
 
     The file must be accessible on the local filesystem.
+
+    Args:
+        server: "big" or "small" CML server.
     """
-    client = _get_client()
+    client = _get_client(server)
     client.definitions.upload_image_file(filename, rename=rename)
-    return f"Image file '{filename}' uploaded"
+    return f"Image file '{filename}' uploaded to {server} CML"
 
 
 @mcp.tool()
-def image_file_list() -> list[str]:
-    """List all uploaded image files on the server."""
-    client = _get_client()
+def image_file_list(server: str = "big") -> list[str]:
+    """List all uploaded image files on the server.
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     return client.definitions.download_image_file_list()
 
 
@@ -664,37 +776,56 @@ def image_definition_create(
     node_definition_id: str,
     label: str,
     disk_image: str,
+    server: str = "big",
 ) -> str:
-    """Create a new image definition linking a disk image to a node type."""
-    client = _get_client()
+    """Create a new image definition linking a disk image to a node type.
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     client.definitions.create_image_definition(
         image_id, node_definition_id, label, disk_image
     )
-    return f"Image definition '{image_id}' created"
+    return f"Image definition '{image_id}' created on {server} CML"
 
 
 @mcp.tool()
-def image_definition_delete(definition_id: str) -> str:
-    """Delete an image definition."""
-    client = _get_client()
+def image_definition_delete(definition_id: str, server: str = "big") -> str:
+    """Delete an image definition.
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     client.definitions.remove_image_definition(definition_id)
-    return f"Image definition '{definition_id}' deleted"
+    return f"Image definition '{definition_id}' deleted from {server} CML"
 
 
 @mcp.tool()
-def node_definition_upload(definition_id: str, body: str) -> str:
-    """Upload or update a node definition (YAML)."""
-    client = _get_client()
+def node_definition_upload(
+    definition_id: str, body: str, server: str = "big"
+) -> str:
+    """Upload or update a node definition (YAML).
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     client.definitions.upload_node_definition(definition_id, body)
-    return f"Node definition '{definition_id}' uploaded"
+    return f"Node definition '{definition_id}' uploaded to {server} CML"
 
 
 @mcp.tool()
-def node_definition_delete(definition_id: str) -> str:
-    """Delete a node definition."""
-    client = _get_client()
+def node_definition_delete(definition_id: str, server: str = "big") -> str:
+    """Delete a node definition.
+
+    Args:
+        server: "big" or "small" CML server.
+    """
+    client = _get_client(server)
     client.definitions.remove_node_definition(definition_id)
-    return f"Node definition '{definition_id}' deleted"
+    return f"Node definition '{definition_id}' deleted from {server} CML"
 
 
 # ---------------------------------------------------------------------------
@@ -1577,13 +1708,27 @@ def lab_wait_converged(lab_id: str, max_iterations: int = 500) -> str:
 
 
 @mcp.tool()
-def lab_find_by_title(title: str) -> list[dict[str, Any]]:
-    """Find labs by title (partial match)."""
-    client = _get_client()
-    labs = client.find_labs_by_title(title)
-    return [
-        {"id": lab.id, "title": lab.title, "state": lab.state()} for lab in labs
-    ]
+def lab_find_by_title(title: str, server: str = "all") -> list[dict[str, Any]]:
+    """Find labs by title (partial match).
+
+    Args:
+        server: "big", "small", or "all" (default) to search both servers.
+    """
+    results = []
+    servers = ["big", "small"] if server == "all" else [server]
+    for srv in servers:
+        try:
+            client = _get_client(srv)
+            for lab in client.find_labs_by_title(title):
+                results.append({
+                    "id": lab.id,
+                    "title": lab.title,
+                    "state": lab.state(),
+                    "server": srv,
+                })
+        except Exception:
+            continue
+    return results
 
 
 # ---------------------------------------------------------------------------
